@@ -68,6 +68,10 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_reduce_scatter,
     sp_shard,
 )
+from vllm_ascend.models.deepseek_v4.model import (
+    DeepseekV4RoutingMetadata,
+    prepare_deepseek_v4_routing_metadata,
+)
 from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
 from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding
 from vllm_ascend.ops.triton.mul_add import muls_add_triton
@@ -268,7 +272,12 @@ class DeepseekV41MoE(nn.Module):
         input_ids: torch.Tensor | None = None,
         hidden_states_fp32: torch.Tensor | None = None,
         already_sequence_parallel: bool = False,
+        routing_metadata: DeepseekV4RoutingMetadata | None = None,
     ) -> torch.Tensor:
+        # Prefer the ids pre-cast at model level; legacy callers that pass
+        # raw ids keep the previous behavior.
+        if routing_metadata is not None and routing_metadata.input_ids is not None:
+            input_ids = routing_metadata.input_ids
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
         if hidden_states_fp32 is not None:
@@ -883,6 +892,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         pre_mix,
         llama_4_scaling=None,
         input_ids=None,
+        routing_metadata: DeepseekV4RoutingMetadata | None = None,
     ):
         use_sequence_parallel = getattr(self, "use_sequence_parallel", False)
         residual = hidden_states
@@ -915,6 +925,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             input_ids=input_ids,
             hidden_states_fp32=x_fp32,
             already_sequence_parallel=use_sequence_parallel,
+            routing_metadata=routing_metadata,
         )
         hidden_states = self.hc_post(x, residual, ffn_post, ffn_comb)
         return hidden_states, ffn_pre
@@ -933,6 +944,11 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         quant_config = vllm_config.quant_config
         self.config = config
         self.has_engram = _engram_enabled_for_runtime(config, vllm_config)
+        self.has_hash_routing = getattr(config, "num_hash_layers", 0) > 0
+        self.has_vision_routing = getattr(config, "vision_n_layers", 0) > 0
+        self.image_sentinel_base_id = (
+            getattr(config, "image_sentinel_base_id", 129257) if self.has_vision_routing else None
+        )
         self.device = current_platform.device_type
         self.use_sequence_parallel_moe = vllm_config.parallel_config.use_sequence_parallel_moe
 
@@ -1560,6 +1576,13 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             hidden_states = sp_shard(hidden_states)
             input_ids = sp_shard(input_ids)
             token_mask = sp_shard(token_mask)
+        # Hash/vision routing metadata depends only on input_ids; derive it
+        # once here instead of per MoE layer.
+        routing_metadata = prepare_deepseek_v4_routing_metadata(
+            input_ids,
+            has_hash_routing=self.has_hash_routing,
+            image_sentinel_base_id=self.image_sentinel_base_id,
+        )
         hidden_states = hidden_states.unsqueeze(1).repeat(1, self.hc_mult, 1)
         pre_mix = hidden_states.new_zeros(hidden_states.shape[0], self.hc_mult, dtype=torch.float32)
         pre_mix[:, 0] = 1.0
@@ -1608,7 +1631,14 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                     active_mask,
                     self.engram_rotation if self.engram_rotated else None,
                 )
-            hidden_states, pre_mix = layer(positions, hidden_states, pre_mix, None, input_ids=input_ids)
+            hidden_states, pre_mix = layer(
+                positions,
+                hidden_states,
+                pre_mix,
+                None,
+                input_ids=input_ids,
+                routing_metadata=routing_metadata,
+            )
         assert last_layer is not None, "Hyper-connection collapse requires at least one decoder layer"
         # MTP needs full HC states
         if self._mtp_hidden_buffer is not None:
@@ -1626,7 +1656,13 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             return hidden_states, aux_hidden_states
         return hidden_states
 
-    def _run_replay_layers(self, hidden_states, pre_mix, positions, input_ids):
+    def _run_replay_layers(self, hidden_states, pre_mix, positions, input_ids, routing_metadata=None):
+        """Run the replayed tail layers outside the main forward loop.
+
+        The bounded-replay adapter forwards a fixed tensor-state tuple, so it
+        cannot carry ``routing_metadata``; replayed layers fall back to the
+        legacy raw-ids path (behavior unchanged).
+        """
         aux = []
         for layer_idx in range(self.decoder_replay_start, self.end_layer):
             layer = self.layers[layer_idx]
@@ -1635,7 +1671,14 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                 if self.use_sequence_parallel:
                     residual = sp_all_gather(residual)[: positions.shape[0]]
                 aux.append(residual)
-            hidden_states, pre_mix = layer(positions, hidden_states, pre_mix, None, input_ids=input_ids)
+            hidden_states, pre_mix = layer(
+                positions,
+                hidden_states,
+                pre_mix,
+                None,
+                input_ids=input_ids,
+                routing_metadata=routing_metadata,
+            )
         return hidden_states, pre_mix, *aux
 
 

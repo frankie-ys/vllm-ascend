@@ -328,3 +328,152 @@ def test_hash_layer_router_bias_is_skipped_when_unused(monkeypatch):
     assert "model.layers.0.mlp.gate.e_score_correction_bias" not in loaded_params
     assert "model.layers.1.mlp.gate.e_score_correction_bias" in loaded_params
     assert torch.allclose(dense_layer.mlp.gate.e_score_correction_bias, dense_bias)
+
+
+def test_prepare_routing_metadata_hash_only():
+    input_ids = torch.tensor([7, 11, 22], dtype=torch.int64)
+
+    metadata = deepseek_v4_module.prepare_deepseek_v4_routing_metadata(
+        input_ids,
+        has_hash_routing=True,
+        image_sentinel_base_id=None,
+    )
+
+    # int64 ids keep tensor identity when no cast is needed.
+    assert metadata.input_ids is input_ids
+    assert metadata.image_token_mask is None
+    assert metadata.hash_token_mask is not None
+    assert bool(metadata.hash_token_mask.all())
+    assert metadata.safe_hash_input_ids is input_ids
+
+    # Non-int64 ids are cast once into a fresh int64 tensor.
+    int32_ids = torch.tensor([7, 11, 22], dtype=torch.int32)
+    casted = deepseek_v4_module.prepare_deepseek_v4_routing_metadata(
+        int32_ids,
+        has_hash_routing=True,
+        image_sentinel_base_id=None,
+    )
+    assert casted.input_ids.dtype == torch.int64
+    assert casted.input_ids is not int32_ids
+    assert casted.input_ids.tolist() == int32_ids.tolist()
+
+
+def test_prepare_routing_metadata_vision_and_hash():
+    input_ids = torch.tensor([7, 129257, 129259, 129261, 129262, 42])
+
+    metadata = deepseek_v4_module.prepare_deepseek_v4_routing_metadata(
+        input_ids,
+        has_hash_routing=True,
+        image_sentinel_base_id=129257,
+    )
+
+    assert metadata.input_ids is input_ids
+    assert metadata.image_token_mask.tolist() == [False, True, True, True, False, False]
+    assert metadata.hash_token_mask.tolist() == [True, False, False, False, True, True]
+    # Only the five in-vocab sentinel ids are zeroed for the hash lookup.
+    assert metadata.safe_hash_input_ids.tolist() == [7, 0, 0, 0, 129262, 42]
+
+
+def test_prepare_routing_metadata_vision_only():
+    input_ids = torch.tensor([7, 129257])
+
+    metadata = deepseek_v4_module.prepare_deepseek_v4_routing_metadata(
+        input_ids,
+        has_hash_routing=False,
+        image_sentinel_base_id=129257,
+    )
+
+    assert metadata.input_ids is input_ids
+    assert metadata.image_token_mask.tolist() == [False, True]
+    assert metadata.hash_token_mask is None
+    assert metadata.safe_hash_input_ids is None
+
+
+def test_prepare_routing_metadata_disabled_or_missing_ids():
+    # Models with plain dynamic routing prepare no metadata at all.
+    disabled = deepseek_v4_module.prepare_deepseek_v4_routing_metadata(
+        torch.tensor([1, 2]),
+        has_hash_routing=False,
+        image_sentinel_base_id=None,
+    )
+    assert disabled.input_ids is None
+    assert disabled.image_token_mask is None
+    assert disabled.hash_token_mask is None
+    assert disabled.safe_hash_input_ids is None
+
+    # Non-first PP ranks (and MTP) have no input_ids; everything stays None.
+    empty = deepseek_v4_module.prepare_deepseek_v4_routing_metadata(
+        None,
+        has_hash_routing=True,
+        image_sentinel_base_id=129257,
+    )
+    assert empty == deepseek_v4_module.DeepseekV4RoutingMetadata(None, None, None, None)
+
+
+def test_deepseek_v4_moe_forward_uses_metadata_input_ids(monkeypatch):
+    """MoE consumes the model-prepared ids; legacy raw-ids calls stay intact."""
+    gate = _FakeGate()
+    fused_moe = MagicMock(return_value=_FakeMoERunner(MagicMock()))
+    ep_group = SimpleNamespace(
+        device_group=SimpleNamespace(size=lambda: 1),
+        rank_in_group=0,
+    )
+    config = SimpleNamespace(
+        hidden_act="silu",
+        hidden_size=8,
+        moe_intermediate_size=16,
+        n_routed_experts=4,
+        n_shared_experts=None,
+        norm_topk_prob=True,
+        num_experts_per_tok=2,
+        num_hash_layers=1,
+        routed_scaling_factor=1.5,
+        scoring_func="sqrtsoftplus",
+        swiglu_limit=10.0,
+        vocab_size=32,
+    )
+    parallel_config = SimpleNamespace(
+        enable_eplb=False,
+        eplb_config=SimpleNamespace(num_redundant_experts=0),
+        use_sequence_parallel_moe=False,
+    )
+
+    monkeypatch.setattr(deepseek_v4_module, "FusedMoEFactory", fused_moe)
+    monkeypatch.setattr(deepseek_v4_module, "ReplicatedLinear", lambda *args, **kwargs: gate)
+    monkeypatch.setattr(deepseek_v4_module, "get_ep_group", lambda: ep_group)
+    monkeypatch.setattr(deepseek_v4_module, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(deepseek_v4_module, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(
+        deepseek_v4_module,
+        "get_ascend_config",
+        lambda: SimpleNamespace(mix_placement=False),
+    )
+    monkeypatch.setattr(deepseek_v4_module.rocm_aiter_ops, "is_fused_moe_enabled", lambda: False)
+    monkeypatch.setattr(
+        deepseek_v4_module.rocm_aiter_ops,
+        "is_fusion_moe_shared_experts_enabled",
+        lambda: False,
+    )
+
+    moe = deepseek_v4_module.DeepseekV4MoE(
+        config=config,
+        parallel_config=parallel_config,
+        prefix="model.layers.0.mlp",
+    )
+
+    input_ids = torch.tensor([3, 17], dtype=torch.int64)
+    metadata = deepseek_v4_module.prepare_deepseek_v4_routing_metadata(
+        input_ids,
+        has_hash_routing=True,
+        image_sentinel_base_id=None,
+    )
+
+    moe(torch.randn(2, config.hidden_size), input_ids=input_ids, routing_metadata=metadata)
+    assert moe.experts.input_ids is metadata.input_ids
+
+    # Without metadata the raw ids are forwarded unchanged.
+    moe(torch.randn(2, config.hidden_size), input_ids=input_ids)
+    assert moe.experts.input_ids is input_ids
+
+    with pytest.raises(ValueError, match="hash MoE routing requires input_ids"):
+        moe(torch.randn(2, config.hidden_size), routing_metadata=metadata)

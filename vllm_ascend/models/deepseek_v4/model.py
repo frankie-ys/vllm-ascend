@@ -87,6 +87,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
 )
 from vllm_ascend.models.deepseek_v4.compressor import Compressor
 from vllm_ascend.models.deepseek_v4.indexer import DeepseekV4Indexer
+from vllm_ascend.models.deepseek_v4.mm_preprocess import IMAGE_SENTINEL_BASE_ID, IMAGE_SENTINEL_TOKEN_NAMES
 from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
 from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding
 from vllm_ascend.ops.triton.mul_add import muls_add_triton
@@ -116,6 +117,66 @@ else:
     from transformers import DeepseekV4Config
 
 sequence_parallel_chunk = sp_shard
+
+# The vision sentinel block borrows five consecutive reserved tokens; the
+# count is owned by mm_preprocess and must stay in sync with the router's
+# ``DEEPSEEK_V4_IMAGE_SENTINEL_COUNT``.
+IMAGE_SENTINEL_COUNT = len(IMAGE_SENTINEL_TOKEN_NAMES)
+
+
+class DeepseekV4RoutingMetadata(typing.NamedTuple):
+    """Routing inputs prepared once per forward and shared by all MoE layers.
+
+    Every field depends only on ``input_ids``, so the model derives them a
+    single time instead of once per MoE layer. The masks also form the
+    contract a future fused gate kernel (vLLM PR #56266 pattern) consumes
+    directly: ``image_token_mask``/``hash_token_mask`` tell the two routing
+    regimes apart and ``safe_hash_input_ids`` keeps the ``tid2eid`` lookup
+    in bounds for vision rows.
+    """
+
+    input_ids: torch.Tensor | None
+    image_token_mask: torch.Tensor | None
+    hash_token_mask: torch.Tensor | None
+    safe_hash_input_ids: torch.Tensor | None
+
+
+def prepare_deepseek_v4_routing_metadata(
+    input_ids: torch.Tensor | None,
+    *,
+    has_hash_routing: bool,
+    image_sentinel_base_id: int | None,
+) -> DeepseekV4RoutingMetadata:
+    """Derive the per-forward routing metadata shared by all MoE layers.
+
+    Returns empty fields when the model neither hash-routes nor vision-routes
+    or when ``input_ids`` is unavailable (e.g. non-first PP ranks), so plain
+    dynamic-routing models pay no overhead and legacy callers keep passing
+    raw ids.
+    """
+    if input_ids is None:
+        return DeepseekV4RoutingMetadata(None, None, None, None)
+    input_ids = input_ids.to(torch.int64)
+    if image_sentinel_base_id is None:
+        if not has_hash_routing:
+            return DeepseekV4RoutingMetadata(None, None, None, None)
+        return DeepseekV4RoutingMetadata(
+            input_ids,
+            None,
+            torch.ones_like(input_ids, dtype=torch.bool),
+            input_ids,
+        )
+    image_token_mask = (input_ids >= image_sentinel_base_id) & (
+        input_ids < image_sentinel_base_id + IMAGE_SENTINEL_COUNT
+    )
+    if not has_hash_routing:
+        return DeepseekV4RoutingMetadata(input_ids, image_token_mask, None, None)
+    return DeepseekV4RoutingMetadata(
+        input_ids,
+        image_token_mask,
+        ~image_token_mask,
+        torch.where(image_token_mask, 0, input_ids),
+    )
 
 
 class AscendDeepseekV4SWACache(VllmDeepseekV4SWACache):
@@ -406,9 +467,14 @@ class DeepseekV4MoE(nn.Module):
         hidden_states: torch.Tensor,
         input_ids: torch.Tensor | None = None,
         hidden_states_fp32: torch.Tensor | None = None,
+        routing_metadata: DeepseekV4RoutingMetadata | None = None,
     ) -> torch.Tensor:
         if self.gate.tid2eid is not None and input_ids is None:
             raise ValueError("DeepSeek V4 hash MoE routing requires input_ids.")
+        # Prefer the ids pre-cast at model level; legacy callers that pass
+        # raw ids keep the previous behavior.
+        if routing_metadata is not None and routing_metadata.input_ids is not None:
+            input_ids = routing_metadata.input_ids
 
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
@@ -799,6 +865,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         residual: torch.Tensor | None,
         llama_4_scaling: torch.Tensor | None = None,
         input_ids: torch.Tensor | None = None,
+        routing_metadata: DeepseekV4RoutingMetadata | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         residual = hidden_states.clone()
         full_num_tokens = positions.shape[0]
@@ -823,6 +890,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             hidden_states,
             input_ids=input_ids,
             hidden_states_fp32=hidden_states_fp32,
+            routing_metadata=routing_metadata,
         )
         hidden_states = self.hc_post(hidden_states, residual, post, comb)
 
@@ -847,6 +915,15 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
 
         self.vocab_size = config.vocab_size
         self.is_v32 = hasattr(config, "index_topk")
+        # Hash-MoE layer selection differs between the two vLLM lanes (see
+        # DeepseekV4MoE); route metadata only needs a global "any hash layer"
+        # decision, so probe both representations.
+        mlp_layer_types = getattr(config, "mlp_layer_types", None)
+        self.has_hash_routing = getattr(config, "num_hash_layers", 0) > 0 or (
+            mlp_layer_types is not None and "hash_moe" in mlp_layer_types
+        )
+        self.has_vision_routing = getattr(config, "vision_n_layers", 0) > 0
+        self.image_sentinel_base_id = IMAGE_SENTINEL_BASE_ID if self.has_vision_routing else None
         if self.is_v32:
             topk_tokens = config.index_topk
             topk_indices_buffer = torch.empty(
@@ -988,6 +1065,14 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             if input_ids is not None:
                 input_ids = sp_shard(input_ids)
 
+        # Hash/vision routing metadata depends only on input_ids; derive it
+        # once here instead of per MoE layer.
+        routing_metadata = prepare_deepseek_v4_routing_metadata(
+            input_ids,
+            has_hash_routing=self.has_hash_routing,
+            image_sentinel_base_id=self.image_sentinel_base_id,
+        )
+
         # Compute llama 4 scaling once per forward pass if enabled
         llama_4_scaling_config = None
         llama_4_scaling: torch.Tensor | None
@@ -1009,6 +1094,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 residual,
                 llama_4_scaling,
                 input_ids=input_ids,
+                routing_metadata=routing_metadata,
             )
             if layer.layer_idx + 1 in self.aux_hidden_state_layers:
                 aux_hidden_state = hidden_states.mean(dim=1)

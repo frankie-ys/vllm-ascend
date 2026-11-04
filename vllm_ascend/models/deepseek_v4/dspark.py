@@ -44,10 +44,12 @@ from vllm.platforms import current_platform
 
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
 from vllm_ascend.models.common.ops.sequence_parallel import sp_padding_mask, sp_shard
+from vllm_ascend.models.deepseek_v4.mm_preprocess import IMAGE_SENTINEL_BASE_ID
 from vllm_ascend.models.deepseek_v4.model import (
     DeepseekV2MixtureOfExperts,
     DeepseekV4DecoderLayer,
     DeepseekV4MoE,
+    prepare_deepseek_v4_routing_metadata,
 )
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
 
@@ -344,6 +346,12 @@ class DeepseekV4DSparkModel(nn.Module):
             hidden_states = sp_shard(hidden_states)
             input_ids = sp_shard(input_ids)
 
+        # Draft layers never hash-route; vision routing still consumes ids.
+        routing_metadata = prepare_deepseek_v4_routing_metadata(
+            input_ids,
+            has_hash_routing=False,
+            image_sentinel_base_id=(IMAGE_SENTINEL_BASE_ID if getattr(self.config, "vision_n_layers", 0) > 0 else None),
+        )
         residual = None
         for layer in self.layers.values():
             hidden_states, residual = layer(
@@ -352,6 +360,7 @@ class DeepseekV4DSparkModel(nn.Module):
                 residual,
                 llama_4_scaling=None,
                 input_ids=input_ids,
+                routing_metadata=routing_metadata,
             )
         if use_sp:
             hidden_states = tensor_model_parallel_all_gather(hidden_states, 0)
