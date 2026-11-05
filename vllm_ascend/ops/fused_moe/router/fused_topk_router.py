@@ -162,18 +162,33 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
                     raise ValueError("DeepSeek V4 vision/hash MoE routing requires input_ids.")
                 input_ids = input_ids.to(torch.int64)
                 tid2eid_ones = self.tid2eid.to(torch.int32) if self.tid2eid is not None else None
-                if _EXTRA_CTX.moe_comm_type == MoECommType.ALLGATHER:
-                    prepare_finalize = _EXTRA_CTX.moe_comm_method.prepare_finalize
-                    input_ids = prepare_finalize.all_gather_input_ids(input_ids)
+                # The model aligns the ids once per forward
+                # (prepare_model_routing_metadata); reuse them when they match
+                # this layer's router rows and keep the legacy per-layer
+                # alignment otherwise (layers that re-shard hidden states,
+                # e.g. bounded replay, or metadata-less legacy callers).
+                aligned_ids = None
+                routing_metadata = _EXTRA_CTX.dsv4_routing_metadata
+                if routing_metadata is not None:
+                    aligned_ids = routing_metadata.aligned_input_ids
+                if aligned_ids is not None and aligned_ids.numel() == router_logits.shape[0]:
+                    input_ids = aligned_ids
                 else:
-                    input_ids = _EXTRA_CTX.moe_comm_method.pad_and_split_input_ids(input_ids)
-                if _EXTRA_CTX.moe_comm_type != MoECommType.ALLGATHER and input_ids.numel() != router_logits.shape[0]:
-                    # Native MoE SP chunks hidden states before MC2/All2All,
-                    # while their replace-allreduce paths retain full token
-                    # ids. Apply the identical TP chunk only when communication
-                    # has not already aligned ids with local router rows.
-                    input_ids = sequence_parallel_chunk(input_ids.reshape(-1, 1)).reshape(-1)
-                input_ids = torch.where(input_ids == -1, 0, input_ids)
+                    if _EXTRA_CTX.moe_comm_type == MoECommType.ALLGATHER:
+                        prepare_finalize = _EXTRA_CTX.moe_comm_method.prepare_finalize
+                        input_ids = prepare_finalize.all_gather_input_ids(input_ids)
+                    else:
+                        input_ids = _EXTRA_CTX.moe_comm_method.pad_and_split_input_ids(input_ids)
+                    if (
+                        _EXTRA_CTX.moe_comm_type != MoECommType.ALLGATHER
+                        and input_ids.numel() != router_logits.shape[0]
+                    ):
+                        # Native MoE SP chunks hidden states before MC2/All2All,
+                        # while their replace-allreduce paths retain full token
+                        # ids. Apply the identical TP chunk only when communication
+                        # has not already aligned ids with local router rows.
+                        input_ids = sequence_parallel_chunk(input_ids.reshape(-1, 1)).reshape(-1)
+                    input_ids = torch.where(input_ids == -1, 0, input_ids)
             else:
                 input_ids = None
                 tid2eid_ones = None

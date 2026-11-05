@@ -77,6 +77,7 @@ from vllm.v1.attention.backends.mla.sparse_swa import DeepseekV4SWACache as Vllm
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
 from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
 from vllm_ascend.models.common.ops.sequence_parallel import (
@@ -139,6 +140,11 @@ class DeepseekV4RoutingMetadata(typing.NamedTuple):
     image_token_mask: torch.Tensor | None
     hash_token_mask: torch.Tensor | None
     safe_hash_input_ids: torch.Tensor | None
+    # Token ids aligned once per forward with the router rows (comm gather /
+    # padding applied, padding sentinels zeroed). Filled by
+    # ``prepare_model_routing_metadata``; ``None`` lets the router fall back
+    # to its legacy per-layer alignment.
+    aligned_input_ids: torch.Tensor | None = None
 
 
 def prepare_deepseek_v4_routing_metadata(
@@ -177,6 +183,68 @@ def prepare_deepseek_v4_routing_metadata(
         ~image_token_mask,
         torch.where(image_token_mask, 0, input_ids),
     )
+
+
+def _align_routing_ids(metadata: DeepseekV4RoutingMetadata) -> DeepseekV4RoutingMetadata:
+    """Align routing ids with the router rows once per forward.
+
+    Runs the input_ids alignment that ``AscendFusedTopKRouter._compute_routing``
+    previously repeated for every MoE layer: under ALLGATHER the ids follow the
+    EP/DP/PCP gather layout of the router logits, under MC2/All2All they are
+    chunked and padded to the uniform per-rank batch, and padding sentinels are
+    zeroed. The comm methods re-derive the identical alignment inside their
+    ``prepare()``, so seeding their per-forward ``num_tokens`` state with the
+    model-local count keeps the result row-exact. Returns the metadata
+    unchanged (``aligned_input_ids`` left as ``None``) when alignment cannot be
+    hoisted out of the MoE layers; the router's row-count guard then falls back
+    to the legacy per-layer path.
+    """
+    if metadata.input_ids is None or not is_forward_context_available():
+        return metadata
+    comm_type = _EXTRA_CTX.moe_comm_type
+    comm_method = _EXTRA_CTX.moe_comm_method
+    if comm_type is None or comm_method is None:
+        return metadata
+    input_ids = metadata.input_ids
+    # prepare() refreshes this per-layer state from the local hidden count
+    # before reading it; the model-local ids count is that same value.
+    comm_method.num_tokens = input_ids.shape[0]
+    if comm_type == MoECommType.ALLGATHER:
+        moe_config = comm_method.moe_config
+        if moe_config.pcp_size > 1:
+            comm_method.num_tokens_pcp = (
+                _EXTRA_CTX.max_tokens_across_dp if moe_config.dp_size > 1 else input_ids.shape[0]
+            )
+        aligned = comm_method.prepare_finalize.all_gather_input_ids(input_ids)
+    else:
+        aligned = comm_method.pad_and_split_input_ids(input_ids)
+    aligned = torch.where(aligned == -1, 0, aligned)
+    return metadata._replace(aligned_input_ids=aligned)
+
+
+def prepare_model_routing_metadata(
+    input_ids: torch.Tensor | None,
+    *,
+    has_hash_routing: bool,
+    image_sentinel_base_id: int | None,
+) -> DeepseekV4RoutingMetadata:
+    """Build the per-forward routing metadata and publish it to the router.
+
+    Combines the pure metadata derivation with the once-per-forward ids
+    alignment and stashes the result on the forward context so every
+    ``AscendFusedTopKRouter`` of this forward can reuse the aligned ids. The
+    stash lives exactly one forward: the context entry resets it, target and
+    drafter models each publish their own.
+    """
+    metadata = _align_routing_ids(
+        prepare_deepseek_v4_routing_metadata(
+            input_ids,
+            has_hash_routing=has_hash_routing,
+            image_sentinel_base_id=image_sentinel_base_id,
+        )
+    )
+    _EXTRA_CTX.dsv4_routing_metadata = metadata
+    return metadata
 
 
 class AscendDeepseekV4SWACache(VllmDeepseekV4SWACache):
@@ -1066,8 +1134,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 input_ids = sp_shard(input_ids)
 
         # Hash/vision routing metadata depends only on input_ids; derive it
-        # once here instead of per MoE layer.
-        routing_metadata = prepare_deepseek_v4_routing_metadata(
+        # once here instead of per MoE layer and align ids with the router
+        # rows in the same pass.
+        routing_metadata = prepare_model_routing_metadata(
             input_ids,
             has_hash_routing=self.has_hash_routing,
             image_sentinel_base_id=self.image_sentinel_base_id,

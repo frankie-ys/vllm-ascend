@@ -49,7 +49,7 @@ from vllm_ascend.models.deepseek_v4.model import (
     DeepseekV2MixtureOfExperts,
     DeepseekV4DecoderLayer,
     DeepseekV4MoE,
-    prepare_deepseek_v4_routing_metadata,
+    prepare_model_routing_metadata,
 )
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
 
@@ -347,7 +347,7 @@ class DeepseekV4DSparkModel(nn.Module):
             input_ids = sp_shard(input_ids)
 
         # Draft layers never hash-route; vision routing still consumes ids.
-        routing_metadata = prepare_deepseek_v4_routing_metadata(
+        routing_metadata = prepare_model_routing_metadata(
             input_ids,
             has_hash_routing=False,
             image_sentinel_base_id=(IMAGE_SENTINEL_BASE_ID if getattr(self.config, "vision_n_layers", 0) > 0 else None),
