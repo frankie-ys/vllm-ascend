@@ -55,7 +55,6 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
 from vllm_ascend.attention.dsa_v41 import (
     DeepseekV41CacheLayer,
@@ -71,7 +70,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
 )
 from vllm_ascend.models.deepseek_v4.model import (
     DeepseekV4RoutingMetadata,
-    prepare_model_routing_metadata,
+    prepare_deepseek_v4_routing_metadata,
 )
 from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
 from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding
@@ -1578,9 +1577,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             input_ids = sp_shard(input_ids)
             token_mask = sp_shard(token_mask)
         # Hash/vision routing metadata depends only on input_ids; derive it
-        # once here instead of per MoE layer and align ids with the router
-        # rows in the same pass.
-        routing_metadata = prepare_model_routing_metadata(
+        # once here instead of per MoE layer.
+        routing_metadata = prepare_deepseek_v4_routing_metadata(
             input_ids,
             has_hash_routing=self.has_hash_routing,
             image_sentinel_base_id=self.image_sentinel_base_id,
@@ -1592,10 +1590,6 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         aux_hidden_states = []
         for layer in self.layers:
             if self.decoder_replay_layers is not None and layer.layer_idx == self.decoder_replay_start:
-                # Replay reorders and zero-pads rows, so the model-level
-                # aligned ids no longer match the replayed router rows; drop
-                # the stash and let those layers run the legacy alignment.
-                _EXTRA_CTX.dsv4_routing_metadata = None
                 hidden_states, pre_mix, *late_aux = self.decoder_replay_layers(
                     hidden_states, pre_mix, positions, input_ids
                 )
