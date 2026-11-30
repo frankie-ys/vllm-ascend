@@ -70,7 +70,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
 )
 from vllm_ascend.models.deepseek_v4.model import (
     DeepseekV4RoutingMetadata,
-    prepare_deepseek_v4_routing_metadata,
+    prepare_deepseek_v4_routing_inputs,
 )
 from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
 from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding
@@ -1578,7 +1578,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             token_mask = sp_shard(token_mask)
         # Hash/vision routing metadata depends only on input_ids; derive it
         # once here instead of per MoE layer.
-        routing_metadata = prepare_deepseek_v4_routing_metadata(
+        routing_metadata = prepare_deepseek_v4_routing_inputs(
             input_ids,
             has_hash_routing=self.has_hash_routing,
             image_sentinel_base_id=self.image_sentinel_base_id,

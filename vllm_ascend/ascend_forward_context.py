@@ -182,6 +182,7 @@ def set_ascend_forward_context(
         forward_context.is_decode_only_node = _is_decode_only_node(vllm_config)
         forward_context.use_mega_moe = use_cann_megamoe(vllm_config)
         forward_context.draft_moe_quant_type = draft_moe_quant_type
+        forward_context.dsv4_routing_cache = None
 
         tp_world_size = get_tensor_model_parallel_world_size()
 
@@ -455,6 +456,7 @@ class _ExtraForwardContextProxy:
         "capturing",
         "moe_comm_type",
         "moe_comm_method",
+        "dsv4_routing_cache",
         "is_decode_only_node",
         "use_mega_moe",
         "mmrs_fusion",

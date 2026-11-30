@@ -58,7 +58,7 @@ from vllm_ascend.utils import normalize_deepseek_v41_config
 from .model import (
     DeepseekV41MixtureOfExperts,
     DeepseekV41MoE,
-    prepare_deepseek_v4_routing_metadata,
+    prepare_deepseek_v4_routing_inputs,
 )
 
 
@@ -293,7 +293,7 @@ class DeepseekV41DSparkModel(torch.nn.Module):
             hidden_states = sp_shard(hidden_states)
             input_ids = sp_shard(input_ids)
         # Draft layers never hash-route; vision routing still consumes ids.
-        routing_metadata = prepare_deepseek_v4_routing_metadata(
+        routing_metadata = prepare_deepseek_v4_routing_inputs(
             input_ids,
             has_hash_routing=False,
             image_sentinel_base_id=(

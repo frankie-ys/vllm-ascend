@@ -179,6 +179,23 @@ def prepare_deepseek_v4_routing_metadata(
     )
 
 
+def prepare_deepseek_v4_routing_inputs(
+    input_ids: torch.Tensor | None,
+    *,
+    has_hash_routing: bool,
+    image_sentinel_base_id: int | None,
+) -> DeepseekV4RoutingMetadata:
+    """Pass an independently owned routing tensor through the opaque MoE op.
+
+    A singleton leading axis opts into the Ascend routing cache. Raw 1D IDs
+    retain legacy behavior. Cloning separates forwards that overwrite the same
+    input buffer, including draft steps. No compiled context mutation occurs.
+    """
+    if input_ids is None or (not has_hash_routing and image_sentinel_base_id is None):
+        return DeepseekV4RoutingMetadata(None, None, None, None)
+    return DeepseekV4RoutingMetadata(input_ids.to(torch.int64).unsqueeze(0).clone(), None, None, None)
+
+
 class AscendDeepseekV4SWACache(VllmDeepseekV4SWACache):
     def __init__(
         self,
@@ -1067,7 +1084,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
 
         # Hash/vision routing metadata depends only on input_ids; derive it
         # once here instead of per MoE layer.
-        routing_metadata = prepare_deepseek_v4_routing_metadata(
+        routing_metadata = prepare_deepseek_v4_routing_inputs(
             input_ids,
             has_hash_routing=self.has_hash_routing,
             image_sentinel_base_id=self.image_sentinel_base_id,

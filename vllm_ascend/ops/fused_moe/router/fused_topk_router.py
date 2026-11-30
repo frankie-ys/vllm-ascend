@@ -24,6 +24,7 @@ from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
+from vllm_ascend.ops.fused_moe.router.routing_cache import prepare_cached_routing
 
 DEEPSEEK_V4_IMAGE_SENTINEL_BASE_ID = 129257
 DEEPSEEK_V4_IMAGE_SENTINEL_COUNT = 5
@@ -39,6 +40,8 @@ def select_deepseek_v4_vision_experts(
     renormalize: bool,
     routed_scaling_factor: float = 1.0,
     image_sentinel_lo: int = DEEPSEEK_V4_IMAGE_SENTINEL_BASE_ID,
+    image_mask: torch.Tensor | None = None,
+    safe_hash_ids: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Select text experts and apply the vision route to image rows.
 
@@ -49,7 +52,8 @@ def select_deepseek_v4_vision_experts(
     """
     scores = torch.nn.functional.softplus(router_logits).sqrt()
     image_hi = image_sentinel_lo + DEEPSEEK_V4_IMAGE_SENTINEL_COUNT
-    image_mask = (input_ids >= image_sentinel_lo) & (input_ids < image_hi)
+    if image_mask is None:
+        image_mask = (input_ids >= image_sentinel_lo) & (input_ids < image_hi)
     row_bias = torch.where(
         image_mask.unsqueeze(-1),
         bias_vl.to(scores.dtype).unsqueeze(0),
@@ -64,7 +68,7 @@ def select_deepseek_v4_vision_experts(
     if tid2eid is None:
         topk_ids = dynamic_ids
     else:
-        lookup_ids = torch.where(image_mask, 0, input_ids)
+        lookup_ids = safe_hash_ids if safe_hash_ids is not None else torch.where(image_mask, 0, input_ids)
         text_ids = tid2eid[lookup_ids].to(torch.int64)
         topk_ids = torch.where(image_mask.unsqueeze(-1), dynamic_ids, text_ids)
     topk_weights = scores.gather(1, topk_ids)
@@ -156,30 +160,66 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
         topk_group = self.topk_group if self.topk_group is not None else 1
         num_expert_group = self.num_expert_group if self.num_expert_group is not None else 1
         renorm = int(self.renormalize)
+        image_mask = None
+        safe_hash_ids = None
         if self.scoring_func == "sqrtsoftplus":
+            fused_vision_hash = self.bias_vl is not None and get_current_hardware_profile().supports(
+                HardwareCapability.MOE_GATING_TOP_K_HASH_VISION
+            )
+            mask_sentinel_lo = self.image_sentinel_lo if self.bias_vl is not None and not fused_vision_hash else None
             if self.tid2eid is not None or self.bias_vl is not None:
                 if input_ids is None:
                     raise ValueError("DeepSeek V4 vision/hash MoE routing requires input_ids.")
                 input_ids = input_ids.to(torch.int64)
                 tid2eid_ones = self.tid2eid.to(torch.int32) if self.tid2eid is not None else None
-                if _EXTRA_CTX.moe_comm_type == MoECommType.ALLGATHER:
-                    prepare_finalize = _EXTRA_CTX.moe_comm_method.prepare_finalize
-                    input_ids = prepare_finalize.all_gather_input_ids(input_ids)
+                comm = _EXTRA_CTX.moe_comm_method
+                prepare = comm.prepare_finalize
+
+                def align(ids):
+                    if _EXTRA_CTX.moe_comm_type == MoECommType.ALLGATHER:
+                        return prepare.all_gather_input_ids(ids)
+                    ids = comm.pad_and_split_input_ids(ids)
+                    if ids.numel() != router_logits.shape[0]:
+                        ids = sequence_parallel_chunk(ids.reshape(-1, 1)).reshape(-1)
+                    return ids
+
+                if input_ids.ndim == 2:
+                    assert input_ids.shape[0] == 1, "Invalid packed DeepSeek routing IDs"
+                    # prepare() has now established this layer's actual layout.
+                    layout = (
+                        id(comm),
+                        _EXTRA_CTX.moe_comm_type,
+                        router_logits.shape[0],
+                        getattr(prepare, "num_tokens", None),
+                        getattr(prepare, "num_tokens_pcp", None),
+                        getattr(prepare, "replace_allreduce", None),
+                        _EXTRA_CTX.max_tokens_across_dp,
+                        _EXTRA_CTX.max_tokens_across_pcp,
+                        _EXTRA_CTX.padded_num_tokens,
+                        mask_sentinel_lo,
+                    )
+                    compiling = torch.compiler.is_compiling()
+                    previous = None if compiling else _EXTRA_CTX.dsv4_routing_cache
+                    routing = prepare_cached_routing(
+                        input_ids,
+                        layout,
+                        align,
+                        mask_sentinel_lo,
+                        DEEPSEEK_V4_IMAGE_SENTINEL_COUNT,
+                        previous,
+                    )
+                    if not compiling:
+                        _EXTRA_CTX.dsv4_routing_cache = routing
+                    input_ids = routing.input_ids
+                    image_mask = routing.image_mask
+                    safe_hash_ids = routing.safe_hash_ids
                 else:
-                    input_ids = _EXTRA_CTX.moe_comm_method.pad_and_split_input_ids(input_ids)
-                if _EXTRA_CTX.moe_comm_type != MoECommType.ALLGATHER and input_ids.numel() != router_logits.shape[0]:
-                    # Native MoE SP chunks hidden states before MC2/All2All,
-                    # while their replace-allreduce paths retain full token
-                    # ids. Apply the identical TP chunk only when communication
-                    # has not already aligned ids with local router rows.
-                    input_ids = sequence_parallel_chunk(input_ids.reshape(-1, 1)).reshape(-1)
-                input_ids = torch.where(input_ids == -1, 0, input_ids)
+                    input_ids = align(input_ids)
+                    input_ids = torch.where(input_ids == -1, 0, input_ids)
+
             else:
                 input_ids = None
                 tid2eid_ones = None
-            fused_vision_hash = self.bias_vl is not None and get_current_hardware_profile().supports(
-                HardwareCapability.MOE_GATING_TOP_K_HASH_VISION
-            )
             if self.bias_vl is not None and input_ids is not None and not fused_vision_hash:
                 topk_weights, topk_ids = select_deepseek_v4_vision_experts(
                     router_logits=router_logits,
@@ -191,6 +231,8 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
                     renormalize=self.renormalize,
                     routed_scaling_factor=self.routed_scaling_factor,
                     image_sentinel_lo=self.image_sentinel_lo,
+                    image_mask=image_mask,
+                    safe_hash_ids=safe_hash_ids,
                 )
                 return topk_weights.to(torch.float32), topk_ids.to(
                     torch.int32 if indices_type is None else indices_type
